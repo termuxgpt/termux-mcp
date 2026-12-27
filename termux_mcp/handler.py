@@ -34,15 +34,16 @@ from .handlers.history import (
 from .handlers.doctor import (handle_capsule, handle_do, handle_doctor,
                               handle_harvest, handle_playbooks)
 from .utils import (
-    shell_quote, shell_quote_num, require_int, require_number, is_safe_path,
+    location_command, shell_quote, shell_quote_num, require_int, require_number, is_safe_path,
     is_sensitive_path, json_response, is_install_command, encode_base64, user_path,
 )
 from .tools_schema import OPENAI_TOOLS, build_catalog
 from .styling import STYLE_TOOLS, run_style_tool
+from . import guards
 from .terminal import TERMINAL_TOOLS, run_terminal_tool
 from .approval import APPROVAL_TOOLS, run_approval_tool
 from .smart import SMART_TOOLS, run_smart_tool
-from . import approval
+from . import approval, config, origin
 from . import websocket as ws
 from .safety import snapshot_before_write, snapshot_targets_from_command, trash_path
 from .security import get_risk_assessment
@@ -124,7 +125,25 @@ class MCPHandler(BaseHTTPRequestHandler):
             self._log(f"JSON read error: {e}")
             return {}
 
+    def _same_site(self) -> bool:
+        from . import auth
+        reason = origin.refusal(self.headers, auth.required(), config.HOST)
+        if not reason:
+            return True
+        self._log(f"Refused {self.command}: {reason}")
+        origin.reject(self, reason)
+        return False
+
+    def do_OPTIONS(self) -> None:
+        if not self._same_site():
+            return
+        self.send_response(204)
+        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.end_headers()
+
     def do_GET(self) -> None:
+        if not self._same_site():
+            return
         path = urlparse(self.path).path
         self._log(f"GET {path}")
 
@@ -180,6 +199,8 @@ class MCPHandler(BaseHTTPRequestHandler):
         json_response(self,404, {"error": "Not found"})
 
     def do_POST(self) -> None:
+        if not self._same_site():
+            return
         path = urlparse(self.path).path
         self._log(f"POST {path}")
 
@@ -592,6 +613,10 @@ class MCPHandler(BaseHTTPRequestHandler):
             return
 
         tool = path.lstrip("/")
+        if tool in ws.SESSION_TOOLS:
+            reply = ws.run_session_tool(tool, data)
+            json_response(self, 403 if reply.get("blocked") or reply.get("denied") else 200, reply)
+            return
         if tool in STYLE_TOOLS:
             result = run_style_tool(tool, data)
         elif tool in TERMINAL_TOOLS:
@@ -661,25 +686,9 @@ class MCPHandler(BaseHTTPRequestHandler):
     def _handle_write(self, data: dict) -> None:
         path = user_path(data.get("path") or "")
         content = (data.get("content") or "")
-        if not path:
-            json_response(self,400, {"error": "Missing 'path'"})
-            return
-        if not is_safe_path(path):
-            json_response(self,403, {"error": "Path not allowed"})
-            return
-
-        if is_sensitive_path(path) and not data.get("confirmed"):
-            json_response(self, 200, {
-                "status": "confirmation_required",
-                "path": path,
-                "risk_level": "sensitive",
-                "blocked": False,
-                "requires_confirmation": True,
-                "message": (
-                    f"Writing to {path} can grant persistent access to this "
-                    "device. Re-send with confirmed: true to proceed."
-                ),
-            })
+        refused = guards.file_change("write", path, data)
+        if refused:
+            json_response(self, *refused)
             return
 
         snap = snapshot_before_write(path, tool="write",
@@ -696,32 +705,18 @@ class MCPHandler(BaseHTTPRequestHandler):
 
     def _handle_mkdir(self, data: dict) -> None:
         path = user_path(data.get("path") or "")
-        if not path:
-            json_response(self,400, {"error": "Missing 'path'"})
-            return
-        if not is_safe_path(path):
-            json_response(self,403, {"error": "Path not allowed"})
+        refused = guards.file_change("mkdir", path, data)
+        if refused:
+            json_response(self, *refused)
             return
         q = shell_quote(path)
         execute_streaming(self, f'if [ -d {q} ]; then echo "Already exists: "{q}" (nothing created)"; else mkdir -p {q} && echo Created: {q}; fi')
 
     def _handle_delete(self, data: dict) -> None:
         path = user_path(data.get("path") or "")
-        recursive = data.get("recursive", False)
-        if not path:
-            json_response(self,400, {"error": "Missing 'path'"})
-            return
-        if not data.get("confirmed"):
-            json_response(self,200, {
-                "status": "confirmation_required",
-                "command": f"rm {'-rf' if recursive else ''} {path}",
-                "risk_level": "warning",
-                "message": f"Delete: {path}",
-                "requires_confirmation": True,
-            })
-            return
-        if not is_safe_path(path):
-            json_response(self,403, {"error": "Path not allowed"})
+        refused = guards.file_change("delete", path, data)
+        if refused:
+            json_response(self, *refused)
             return
         trashed = trash_path(path, tool="delete",
                              task_id=data.get("task_id", ""))
@@ -835,8 +830,7 @@ class MCPHandler(BaseHTTPRequestHandler):
         execute_streaming(self, "termux-wifi-scaninfo 2>/dev/null || echo '[]'")
 
     def _handle_location(self, data: dict) -> None:
-        provider = data.get("provider", "gps").strip()
-        execute_streaming(self, f"termux-location -p {shell_quote(provider)} -r last 2>/dev/null || echo '{{}}'")
+        execute_streaming(self, location_command(str(data.get("provider") or "gps").strip()))
 
     def _handle_contacts(self, data: dict) -> None:
         execute_streaming(self, "termux-contact-list 2>/dev/null || echo '[]'")

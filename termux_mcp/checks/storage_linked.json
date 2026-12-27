@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "id": "storage_linked",
-  "title": "Shared storage is linked",
+  "title": "Shared storage is open",
   "severity": "high",
-  "probe": "test -d ~/storage/shared",
+  "probe": "test -d ~/storage/shared || ls /storage/emulated/0/ >/dev/null 2>&1",
   "explain": "Without this, Termux cannot see Downloads, Documents or your photos.",
   "fix": {"playbook": "termux_storage_setup"}
 }

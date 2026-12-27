@@ -192,11 +192,10 @@ class RiskGateCoverageTests(unittest.TestCase):
             self.assertTrue(get_risk_assessment(cmd)["blocked"], cmd)
 
     def test_origin_check_rejects_rebinding(self):
-        from termux_mcp.mcp_transport_http import _origin_allowed
+        from termux_mcp.origin import origin_allowed
 
-        self.assertTrue(_origin_allowed("127.0.0.1", ""))
-        self.assertFalse(_origin_allowed("127.0.0.1", "https://evil.com"))
-        self.assertFalse(_origin_allowed("evil.com", "https://evil.com"))
+        self.assertFalse(origin_allowed("https://evil.com"))
+        self.assertFalse(origin_allowed("null"))
 
 
 class SensitivePathTests(unittest.TestCase):

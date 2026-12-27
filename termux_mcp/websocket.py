@@ -10,6 +10,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
+from . import guards, tmux
 from .config import AUTO_INPUT_INTERVAL, HOME, MAX_OUTPUT_BYTES
 from .safety import snapshot_before_write, trash_path
 from .styling import STYLE_TOOLS, run_style_tool
@@ -17,11 +18,9 @@ from .terminal import TERMINAL_TOOLS, TerminalManager, run_terminal_tool
 from .approval import APPROVAL_TOOLS, run_approval_tool, spend
 from .smart import SMART_TOOLS, run_smart_tool
 from .security import get_risk_assessment
-from .utils import (encode_base64, expand_home, is_install_command,
+from .utils import (LOCATION_PROVIDERS, location_command, encode_base64, expand_home, is_install_command,
                     is_safe_path, kill_process_group, require_int, shell_quote,
                     split_cd_chain, user_path)
-
-LOCATION_PROVIDERS = ("gps", "network")
 
 WS_MAGIC = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OP_TEXT = 0x1
@@ -34,20 +33,92 @@ _ws_session = {"name": None, "created": False}
 
 _session_trackers = {}
 
+SESSION_SETTLE_SECONDS = 1.2
+
 
 def _session_capture(sess: str, seen: int):
     try:
-        out = os.popen(
-            f'tmux capture-pane -p -S - -t {shell_quote(sess)} 2>/dev/null'
-        ).read()
+        out = tmux.capture(sess)
     except Exception:
         return "", seen
-    lines = out.split("\n")
+    lines = out.rstrip().split("\n") if out.strip() else []
     if len(lines) > seen:
         new_lines = lines[seen:]
         seen = len(lines)
         return "\n".join(new_lines) + "\n", seen
     return "", seen
+
+
+SESSION_TOOLS = frozenset({"session_start", "session_run", "session_poll",
+                           "session_list", "session_kill"})
+
+
+def session_gate(cmd: str, sess_name: str, params: dict) -> dict:
+    from . import kernel
+    folder = tmux.folder(sess_name) if tmux.alive(sess_name) else ""
+    return kernel.gate(cmd, confirmed=bool(params.get("confirmed")),
+                       tool="session_run", cwd=folder)
+
+
+def _ensure_session(name: str) -> dict:
+    if tmux.ensure(name):
+        _session_trackers[name] = {"seen": 0}
+        _ws_session["name"] = name
+        _ws_session["created"] = True
+    return _session_trackers.setdefault(name, {"seen": 0})
+
+
+def run_session_tool(tool: str, params: dict) -> dict:
+    from . import kernel
+    p = params or {}
+    if tool == "session_list":
+        return {"sessions": tmux.listing()}
+
+    if tool == "session_start":
+        name = p.get("name") or p.get("session") or "termux-mcp"
+    else:
+        name = p.get("session") or _ws_session.get("name") or "termux-mcp"
+    if not tmux.valid_name(name):
+        return {"error": tmux.BAD_NAME, "is_error": True, "code": "E_ARGS"}
+
+    if tool == "session_start":
+        _ensure_session(name)
+        _session_trackers[name] = {"seen": 0}
+        _ws_session["name"] = name
+        _ws_session["created"] = True
+        return {"output": f"Session '{name}' ready. Run commands with session_run, "
+                          f"poll output with session_poll."}
+
+    if tool == "session_run":
+        cmd = str(p.get("cmd") or "").strip()
+        if not cmd:
+            return {"error": "Missing cmd"}
+        decision = session_gate(cmd, name, p)
+        if decision["status"] == "confirm":
+            return kernel.confirmation_payload(cmd, decision)
+        if not decision["allow"]:
+            return dict(kernel.refusal_payload(decision), is_error=True)
+        tracker = _ensure_session(name)
+        tmux.send(name, cmd)
+        time.sleep(SESSION_SETTLE_SECONDS)
+        initial, tracker["seen"] = _session_capture(name, tracker["seen"])
+        preview = initial.strip()[-2000:]
+        return {
+            "output": f"Started in session '{name}':\n{preview or '(no output yet — use session_poll)'}",
+            "session": name,
+        }
+
+    if tool == "session_poll":
+        tracker = _session_trackers.setdefault(name, {"seen": 0})
+        output, tracker["seen"] = _session_capture(name, tracker["seen"])
+        return {"output": output.strip()[-4000:] or "(no new output)",
+                "running": tmux.alive(name), "session": name}
+
+    tmux.kill(name)
+    _session_trackers.pop(name, None)
+    _ws_session["name"] = None
+    _ws_session["created"] = False
+    return {"killed": name}
 
 
 TRUNCATION_MARKER = f"\n[Output truncated: max {MAX_OUTPUT_BYTES} bytes — full output not sent]\n"
@@ -195,6 +266,8 @@ def _spawn_auto_input(process: subprocess.Popen, cmd: str) -> None:
 
 def _ws_run_process(sock, raw_cmd: str, conn: dict) -> str:
     raw_cmd = raw_cmd.strip()
+    if not os.path.isdir(conn["cwd"]):
+        conn["cwd"] = HOME
 
     if raw_cmd.startswith("cd"):
         _, chained = split_cd_chain(raw_cmd[2:].strip())
@@ -221,7 +294,7 @@ def _ws_run_process(sock, raw_cmd: str, conn: dict) -> str:
     try:
         from . import kernel
         kwargs = dict(shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                      stdin=subprocess.PIPE, text=True, cwd=conn["cwd"])
+                      stdin=subprocess.PIPE, text=True, errors="replace", cwd=conn["cwd"])
         kwargs.update(kernel.popen_kwargs())
         limit = kernel.timeout_for(raw_cmd)
         process = subprocess.Popen(f"export PAGER=cat; {cmd}", **kwargs)
@@ -319,6 +392,21 @@ def _ws_risk_gate(sock, conn: dict, req_id, cmd: str, params: dict,
     return True
 
 
+def _ws_refused(sock, conn: dict, req_id, refused) -> bool:
+    if not refused:
+        return False
+    _, payload = refused
+    if payload.get("requires_confirmation"):
+        reply = {"output": json.dumps(payload), "is_error": False}
+    else:
+        reply = dict(payload, is_error=True)
+    if req_id is None:
+        _send_frame(sock, conn, ((reply.get("error") or reply["output"]) + "\n").encode())
+    else:
+        _ws_reply(sock, conn, req_id, reply)
+    return True
+
+
 def _ws_bridge_tool(tool: str, params: dict):
     from . import mcp_bridge
 
@@ -403,11 +491,7 @@ def _ws_execute_tool_inner(sock, tool: str, params: dict, conn: dict, req_id) ->
     elif tool == "write":
         path = user_path(p.get("path", ""))
         content = p.get("content", "")
-        if not path:
-            _ws_reply(sock, conn, req_id,{"error": "Missing path"})
-            return
-        if not is_safe_path(path):
-            _ws_reply(sock, conn, req_id,{"error": "Path not allowed"})
+        if _ws_refused(sock, conn, req_id, guards.file_change("write", path, p)):
             return
         snapshot_before_write(path, tool="write",
                                   task_id=p.get("task_id", ""))
@@ -418,16 +502,14 @@ def _ws_execute_tool_inner(sock, tool: str, params: dict, conn: dict, req_id) ->
 
     elif tool == "mkdir":
         path = user_path(p.get("path", ""))
-        if not path or not is_safe_path(path):
-            _ws_reply(sock, conn, req_id,{"error": "Invalid path"})
+        if _ws_refused(sock, conn, req_id, guards.file_change("mkdir", path, p)):
             return
         q = shell_quote(path)
         cmd = f'if [ -d {q} ]; then echo "Already exists: "{q}" (nothing created)"; else mkdir -p {q} && echo Created: {q}; fi'
 
     elif tool == "delete":
         path = user_path(p.get("path", ""))
-        if not path or not is_safe_path(path):
-            _ws_reply(sock, conn, req_id,{"error": "Invalid path"})
+        if _ws_refused(sock, conn, req_id, guards.file_change("delete", path, p)):
             return
         dest = trash_path(path, tool="delete",
                           task_id=p.get("task_id", ""))
@@ -498,7 +580,7 @@ def _ws_execute_tool_inner(sock, tool: str, params: dict, conn: dict, req_id) ->
             _ws_reply(sock, conn, req_id,
                       {"error": f"provider must be one of: {', '.join(LOCATION_PROVIDERS)}"})
             return
-        cmd = f"termux-location -p {provider} -r last 2>/dev/null || echo '{{}}'"
+        cmd = location_command(provider)
 
     elif tool == "wifi":
         cmd = "termux-wifi-connectioninfo 2>/dev/null || echo '{}'"
@@ -636,12 +718,8 @@ def _ws_execute_tool_inner(sock, tool: str, params: dict, conn: dict, req_id) ->
         cmd = f"tesseract {shell_quote(inp)} stdout 2>/dev/null || echo 'Install: pkg install tesseract'"
 
     elif tool == "system_info":
-        cmd = ('cpu=$(top -bn1 2>/dev/null | grep -oP "[0-9.]+%" | head -1 | tr -d "%" || echo 0);'
-               r'ram_total=$(free -m 2>/dev/null | awk "/Mem:/{print \$2}" || echo 0);'
-               r'ram_used=$(free -m 2>/dev/null | awk "/Mem:/{print \$3}" || echo 0);'
-               r'disk_total=$(df -m /data 2>/dev/null | awk "END{print \$2}" || echo 0);'
-               r'disk_used=$(df -m /data 2>/dev/null | awk "END{print \$3}" || echo 0);'
-               'echo "{\\"cpu_percent\\":\\"$cpu\\",\\"ram_mb_total\\":$ram_total,\\"ram_mb_used\\":$ram_used,\\"disk_mb_total\\":$disk_total,\\"disk_mb_used\\":$disk_used}"')
+        from .handlers.features import SYSTEM_INFO
+        cmd = SYSTEM_INFO
 
     elif tool == "process_list":
         try:
@@ -704,36 +782,11 @@ def _ws_execute_tool_inner(sock, tool: str, params: dict, conn: dict, req_id) ->
             cmd = f'ls -lh {HOME}/*.tar.gz 2>/dev/null || echo "No local backups"'
 
     elif tool == "git_pr":
-        action = p.get("action", "list")
-        repo = p.get("repo", "")
-        flags = f" --repo {shell_quote(repo)}" if repo else ""
-        if action == "list":
-            state = p.get("state", "open")
-            limit = p.get("limit", 10)
-            cmd = f'gh pr list --state {state} --limit {limit} {flags} 2>&1 || echo "Install: pkg install gh && gh auth login"'
-        elif action == "status":
-            cmd = f'gh pr status {flags} 2>&1 || echo "No PRs"'
-        elif action == "view":
-            num = p.get("number", "")
-            cmd = f'gh pr view {num} {flags} 2>&1 || echo "PR not found"' if num else 'echo "Missing number"'
-        elif action == "diff":
-            num = p.get("number", "")
-            cmd = f'gh pr diff {num} {flags} 2>&1 | head -300 || echo "Cannot show diff"' if num else 'echo "Missing number"'
-        elif action == "merge":
-            num = p.get("number", "")
-            method = p.get("method", "merge")
-            cmd = f'gh pr merge {num} --{method} {flags} 2>&1 || echo "Merge failed"' if num else 'echo "Missing number"'
-        elif action == "approve":
-            num = p.get("number", "")
-            cmd = f'gh pr review {num} --approve {flags} 2>&1 || echo "Approve failed"' if num else 'echo "Missing number"'
-        elif action == "create":
-            title = p.get("title", "")
-            body = p.get("body", "")
-            base = p.get("base", "main")
-            draft = " --draft" if p.get("draft", False) else ""
-            cmd = f'gh pr create --title {shell_quote(title)} --body {shell_quote(body or "")} --base {shell_quote(base)}{draft} {flags} 2>&1 || echo "Create failed"' if title else 'echo "Missing title"'
-        else:
-            cmd = 'echo "Actions: list view diff merge approve status create"'
+        try:
+            cmd = guards.pull_request(p)
+        except ValueError as e:
+            _ws_reply(sock, conn, req_id, {"error": str(e), "is_error": True})
+            return
 
     elif tool == "recipe_list":
         from .handlers.features import _load_recipes
@@ -746,13 +799,9 @@ def _ws_execute_tool_inner(sock, tool: str, params: dict, conn: dict, req_id) ->
 
     elif tool == "recipe_run":
         from .handlers.features import _load_recipes
-        recipe_id = p.get("recipe", "")
-        recipes = _load_recipes()
-        recipe = recipes.get(recipe_id)
-        if not recipe:
-            _ws_reply(sock, conn, req_id,{"error": f"Recipe '{recipe_id}' not found"})
+        cmd, refused = guards.recipe(_load_recipes(), p, conn.get("cwd", ""))
+        if _ws_refused(sock, conn, req_id, refused):
             return
-        cmd = " && ".join([f'echo "> {s}" && {s}' for s in recipe["steps"]])
 
     elif tool == "recipe_save":
         from .handlers.features import _load_recipes, _save_recipes
@@ -837,87 +886,11 @@ def _ws_execute_tool_inner(sock, tool: str, params: dict, conn: dict, req_id) ->
             _ws_reply(sock, conn, req_id,{"error": str(e)})
         return
 
-    elif tool == "session_start":
-        name = p.get("name", "termux-mcp")
-        exists = os.popen(
-            f'tmux has-session -t {shell_quote(name)} 2>/dev/null && echo yes || echo no'
-        ).read().strip() == "yes"
-        if not exists:
-            os.system(f'tmux new-session -d -s {shell_quote(name)} 2>/dev/null')
-        os.system(
-            f'tmux set-option -t {shell_quote(name)} history-limit 20000 2>/dev/null'
-        )
-        _session_trackers[name] = {"seen": 0}
-        _ws_session["name"] = name
-        _ws_session["created"] = True
-        _ws_reply(sock, conn, req_id, {
-            "output": f"Session '{name}' ready. Run commands with session_run, "
-                      f"poll output with session_poll."
-        })
-        return
-
-    elif tool == "session_run":
-        sess_name = p.get("session") or _ws_session.get("name") or "termux-mcp"
-        cmd_to_run = p.get("cmd", "")
-        if not cmd_to_run:
-            _ws_reply(sock, conn, req_id, {"error": "Missing cmd"})
-            return
-        exists = os.popen(
-            f'tmux has-session -t {shell_quote(sess_name)} 2>/dev/null && echo yes || echo no'
-        ).read().strip() == "yes"
-        if not exists:
-            os.system(f'tmux new-session -d -s {shell_quote(sess_name)} 2>/dev/null')
-            os.system(
-                f'tmux set-option -t {shell_quote(sess_name)} history-limit 20000 2>/dev/null'
-            )
-            _session_trackers[sess_name] = {"seen": 0}
-            _ws_session["name"] = sess_name
-            _ws_session["created"] = True
-
-        tracker = _session_trackers.setdefault(sess_name, {"seen": 0})
-        os.system(
-            f'tmux send-keys -t {shell_quote(sess_name)} {shell_quote(cmd_to_run)} Enter'
-        )
-        time.sleep(1.2)
-        initial, tracker["seen"] = _session_capture(sess_name, tracker["seen"])
-        preview = initial.strip()
-        if len(preview) > 2000:
-            preview = preview[-2000:]
-        _ws_reply(sock, conn, req_id, {
-            "output": f"Started in session '{sess_name}':\n{preview or '(no output yet — use session_poll)'}",
-            "session": sess_name,
-        })
-        return
-
-    elif tool == "session_poll":
-        sess_name = p.get("session") or _ws_session.get("name") or "termux-mcp"
-        tracker = _session_trackers.setdefault(sess_name, {"seen": 0})
-        output, tracker["seen"] = _session_capture(sess_name, tracker["seen"])
-        alive = os.popen(
-            f'tmux has-session -t {shell_quote(sess_name)} 2>/dev/null && echo yes || echo no'
-        ).read().strip() == "yes"
-        preview = output.strip()
-        if len(preview) > 4000:
-            preview = preview[-4000:]
-        _ws_reply(sock, conn, req_id, {
-            "output": preview or "(no new output)",
-            "running": alive,
-            "session": sess_name,
-        })
-        return
-
-    elif tool == "session_list":
-        out = os.popen('tmux list-sessions 2>/dev/null || echo "No sessions (tmux not installed?)"').read().strip()
-        _ws_reply(sock, conn, req_id, {"sessions": out})
-        return
-
-    elif tool == "session_kill":
-        name = p.get("session") or _ws_session.get("name") or "termux-mcp"
-        os.system(f'tmux kill-session -t {shell_quote(name)} 2>/dev/null')
-        _session_trackers.pop(name, None)
-        _ws_session["name"] = None
-        _ws_session["created"] = False
-        _ws_reply(sock, conn, req_id, {"killed": name})
+    elif tool in SESSION_TOOLS:
+        reply = run_session_tool(tool, p)
+        if reply.get("requires_confirmation"):
+            reply = {"output": json.dumps(reply), "is_error": False}
+        _ws_reply(sock, conn, req_id, reply)
         return
 
     elif tool in STYLE_TOOLS:

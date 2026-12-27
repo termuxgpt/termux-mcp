@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "id": "dpkg_lock_free",
-  "title": "No package manager is stuck",
+  "title": "No install is running",
   "severity": "medium",
-  "probe": "test ! -f $PREFIX/var/lib/dpkg/lock && test ! -f $PREFIX/var/lib/dpkg/lock-frontend",
-  "explain": "A stale lock means an earlier install was interrupted. Every later install will refuse to run."
+  "probe": "! pgrep -x 'apt|apt-get|dpkg' >/dev/null 2>&1",
+  "explain": "Another install is still running. A second one will refuse to start until it finishes."
 }

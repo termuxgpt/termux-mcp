@@ -94,7 +94,8 @@ OPENAI_TOOLS = [
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "File path"},
-                    "content": {"type": "string", "description": "Content to write"}
+                    "content": {"type": "string", "description": "Content to write"},
+                    "confirmed": {"type": "boolean"}
                 },
                 "required": ["path", "content"]
             }
@@ -691,7 +692,8 @@ OPENAI_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "recipe": {"type": "string", "description": "Recipe id"}
+                    "recipe": {"type": "string", "description": "Recipe id"},
+                    "confirmed": {"type": "boolean"}
                 },
                 "required": ["recipe"]
             }
@@ -752,7 +754,8 @@ OPENAI_TOOLS = [
                 "type": "object",
                 "properties": {
                     "cmd": {"type": "string", "description": "Command to run"},
-                    "session": {"type": "string", "description": "Session name"}
+                    "session": {"type": "string", "description": "Session name"},
+                    "confirmed": {"type": "boolean", "description": "Acknowledge a risk warning", "default": False}
                 },
                 "required": ["cmd"]
             }
@@ -847,7 +850,8 @@ OPENAI_TOOLS = [
                 "type": "object",
                 "properties": {
                     "session": {"type": "string", "description": "Session id"},
-                    "data": {"type": "string", "description": "Raw characters to send"}
+                    "data": {"type": "string", "description": "Raw characters to send"},
+                    "confirmed": {"type": "boolean"}
                 },
                 "required": ["session", "data"]
             }

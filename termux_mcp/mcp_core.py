@@ -9,7 +9,7 @@ import uuid
 from typing import Callable, Optional
 
 
-from . import mcp_bridge
+from . import mcp_bridge, tmux, websocket
 from . import mcp_config as cfg
 from .config import COMMAND_TIMEOUT, HOME, MAX_OUTPUT_BYTES
 from .safety import snapshot_targets_from_command
@@ -20,8 +20,8 @@ from .terminal import interactive_program, run_terminal_tool
 from .approval import APPROVAL_TOOLS, run_approval_tool
 from .smart import MCP_DEFS as SMART_TOOL_DEFS, SMART_TOOLS, run_smart_tool
 from .playbook import requirement_ids
-from .utils import expand_home, kill_process_group, shell_quote, split_cd_chain
-from .websocket import _session_capture, _spawn_auto_input
+from .utils import expand_home, kill_process_group, split_cd_chain
+from .websocket import _session_capture, _spawn_auto_input, session_gate
 
 
 logger = logging.getLogger(__name__)
@@ -92,6 +92,7 @@ NATIVE_TOOL_DEFS = [
                             "default": DEFAULT_TMUX_SESSION},
                 "cmd": {"type": "string",
                         "description": "Command to run in the session"},
+                "confirmed": {"type": "boolean", "default": False},
             },
             "required": ["cmd"],
         },
@@ -562,7 +563,7 @@ def _execute_command(session: MCPSession, raw_cmd: str) -> dict:
         from . import kernel
         kwargs = {"shell": True, "stdout": subprocess.PIPE,
                   "stderr": subprocess.STDOUT, "stdin": subprocess.PIPE,
-                  "text": True, "cwd": session.cwd}
+                  "text": True, "errors": "replace", "cwd": session.cwd}
         kwargs.update(kernel.popen_kwargs())
         limit = kernel.timeout_for(raw_cmd)
         timed_out = threading.Event()
@@ -629,6 +630,20 @@ def _error_from_meta(meta: dict) -> bool:
     return meta["error"] or meta["timed_out"] or (code not in (None, 0))
 
 
+def _refused(decision: dict) -> Optional[dict]:
+    if decision["allow"]:
+        return None
+    if decision["status"] != "confirm":
+        return {"text": decision["message"], "is_error": True,
+                "code": decision["code"]}
+    return {
+        "text": (decision["message"] + "\n\nRe-invoke with `confirmed: true` "
+                 "to proceed, or approve this exact command on the device "
+                 "with the approve tool first."),
+        "is_error": False,
+    }
+
+
 def _tool_run(session: MCPSession, params: dict) -> dict:
     p = params or {}
     cmd = str(p.get("cmd", "")).strip()
@@ -638,16 +653,9 @@ def _tool_run(session: MCPSession, params: dict) -> dict:
 
     from . import kernel
     decision = kernel.gate(cmd, confirmed=confirmed, cwd=session.cwd)
-    if not decision["allow"] and decision["status"] != "confirm":
-        return {"text": decision["message"], "is_error": True,
-                "code": decision["code"]}
-    if decision["status"] == "confirm":
-        return {
-            "text": (decision["message"] + "\n\nRe-invoke with `confirmed: true` "
-                     "to proceed, or approve this exact command on the device "
-                     "with the approve tool first."),
-            "is_error": False,
-        }
+    refused = _refused(decision)
+    if refused is not None:
+        return refused
 
     interactive = interactive_program(cmd)
     if interactive and not confirmed:
@@ -685,12 +693,7 @@ def _tool_cancel(session: MCPSession) -> dict:
 
 
 def _ensure_tmux(session: MCPSession, name: str) -> None:
-    alive = os.popen(
-        f"tmux has-session -t {name} 2>/dev/null && echo yes || echo no"
-    ).read().strip() == "yes"
-    if not alive:
-        os.system(f"tmux new-session -d -s {name} 2>/dev/null")
-        os.system(f"tmux set-option -t {name} history-limit 20000 2>/dev/null")
+    tmux.ensure(name)
     session.tmux_seen.setdefault(name, 0)
 
 
@@ -698,18 +701,18 @@ def _tool_session(session: MCPSession, name: str, params: dict) -> dict:
     p = params or {}
     sess_name = str(p.get("session") or DEFAULT_TMUX_SESSION)
 
+    if name == "session_list":
+        return {"text": tmux.listing(), "is_error": False}
+
+    if not tmux.valid_name(sess_name):
+        return {"text": tmux.BAD_NAME, "is_error": True}
+
     if name == "session_start":
         _ensure_tmux(session, sess_name)
         return {"text": f"Session '{sess_name}' ready.", "is_error": False}
 
-    if name == "session_list":
-        out = os.popen(
-            "tmux list-sessions 2>/dev/null || echo 'No sessions (tmux not installed?)'"
-        ).read().strip()
-        return {"text": out, "is_error": False}
-
     if name == "session_kill":
-        os.system(f"tmux kill-session -t {sess_name} 2>/dev/null")
+        tmux.kill(sess_name)
         session.tmux_seen.pop(sess_name, None)
         return {"text": f"Killed: {sess_name}", "is_error": False}
 
@@ -717,9 +720,12 @@ def _tool_session(session: MCPSession, name: str, params: dict) -> dict:
         cmd = str(p.get("cmd", "")).strip()
         if not cmd:
             return {"text": "Missing cmd", "is_error": True}
+        refused = _refused(session_gate(cmd, sess_name, p))
+        if refused is not None:
+            return refused
         _ensure_tmux(session, sess_name)
-        os.system(f"tmux send-keys -t {sess_name} {shell_quote(cmd)} Enter")
-        time.sleep(1.2)
+        tmux.send(sess_name, cmd)
+        time.sleep(websocket.SESSION_SETTLE_SECONDS)
         seen = session.tmux_seen[sess_name]
         initial, session.tmux_seen[sess_name] = _session_capture(
             sess_name, seen)
@@ -731,13 +737,10 @@ def _tool_session(session: MCPSession, name: str, params: dict) -> dict:
         ), "is_error": False}
 
     if name == "session_poll":
-        _ensure_tmux(session, sess_name)
-        seen = session.tmux_seen[sess_name]
+        seen = session.tmux_seen.get(sess_name, 0)
         output, session.tmux_seen[sess_name] = _session_capture(
             sess_name, seen)
-        alive = os.popen(
-            f"tmux has-session -t {sess_name} 2>/dev/null && echo yes || echo no"
-        ).read().strip() == "yes"
+        alive = tmux.alive(sess_name)
         preview = output.strip()
         if len(preview) > 4000:
             preview = preview[-4000:]

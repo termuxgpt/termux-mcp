@@ -3,6 +3,7 @@ import glob
 import hashlib
 import os
 import re
+import shlex
 import shutil
 from typing import List, Optional
 
@@ -25,9 +26,10 @@ def inside_safety_area(path: str) -> bool:
     try:
         real = os.path.realpath(path).replace("\\", "/")
         root = os.path.realpath(safety_root("")).replace("\\", "/").rstrip("/")
+        keys = os.path.realpath(os.path.join(HOME, ".termuxgpt")).replace("\\", "/")
     except (OSError, ValueError):
         return True
-    return real == root or real.startswith(root + "/")
+    return any(real == base or real.startswith(base + "/") for base in (root, keys))
 
 
 def prune_old_dirs(root: str, keep: int) -> None:
@@ -126,6 +128,38 @@ _WRITE_PATTERNS = [
 ]
 
 
+_QUOTED = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'", re.S)
+_NESTED_SHELL = re.compile(r"\b(?:sh|bash|dash|zsh|fish|eval|xargs|su|proot-distro)\b")
+_SED = re.compile(r"(?<![\w./-])sed\s((?:\\\n|[^;&|<>\n])+)")
+
+
+def _mask_quotes(cmd: str) -> str:
+    return _QUOTED.sub(lambda m: re.sub(r"[\s;&|<>]", "_", m.group(0)), cmd)
+
+
+def _sed_files(cmd: str, masked: str) -> List[str]:
+    files = []
+    for m in _SED.finditer(masked):
+        try:
+            words = shlex.split(cmd[m.start(1):m.end(1)])
+        except ValueError:
+            continue
+        if not any(re.match(r"-[a-zA-Z]*i|--in-place", w) for w in words):
+            continue
+        scripted, plain, skip = False, [], False
+        for word in words:
+            if skip:
+                skip = False
+            elif re.match(r"(?:-[a-zA-Z]*[ef]|--expression|--file)$", word):
+                scripted = skip = True
+            elif word.startswith(("--expression=", "--file=")):
+                scripted = True
+            elif not word.startswith("-") and word.strip():
+                plain.append(word)
+        files.extend(plain if scripted else plain[1:])
+    return files
+
+
 def _is_black_hole(path: str) -> bool:
     return (
         path in _DEV_NULLISH
@@ -162,18 +196,23 @@ def write_targets(cmd: str, include_removals: bool = False) -> List[str]:
         elif os.path.isdir(os.path.dirname(path) or "."):
             targets.add(path)
 
-    for m in _WRITE_PATTERNS[0].finditer(cmd):
-        add(m.group(1))
+    masked = _mask_quotes(cmd)
+    scan = cmd if _NESTED_SHELL.search(masked) else masked
+    for m in _WRITE_PATTERNS[0].finditer(scan):
+        add(cmd[m.start(1):m.end(1)])
     for m in _WRITE_PATTERNS[1].finditer(cmd):
         add(m.group(1))
     for m in _WRITE_PATTERNS[2].finditer(cmd):
         args = m.group(1).strip()
         if args:
             add(args.split()[-1])
-    for m in _WRITE_PATTERNS[3].finditer(cmd):
-        args = m.group(1).strip()
-        if re.search(r"(?:^|\s)(?:-i|--in-place)(?:\s|$)", args) and args:
-            add(args.split()[-1])
+    for name in _sed_files(cmd, masked):
+        add(name)
+    if scan is cmd:
+        for m in _WRITE_PATTERNS[3].finditer(cmd):
+            args = m.group(1).strip()
+            if re.search(r"(?:^|\s)(?:-i|--in-place)(?:\s|$)", args):
+                add(args.split()[-1].strip("\"'"))
     for m in _WRITE_PATTERNS[4].finditer(cmd):
         add(m.group(1))
     for m in _WRITE_PATTERNS[5].finditer(cmd):

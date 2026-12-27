@@ -173,7 +173,7 @@ def _figlet(text: str, font: str):
         argv += ["-f", font]
     argv.append(text)
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=15)
     except FileNotFoundError:
         return None, "figlet is not installed. Run: pkg install figlet"
     except subprocess.TimeoutExpired:
@@ -200,7 +200,7 @@ def _parse_figlet_fonts(output: str):
 def _figlet_fonts():
     try:
         done = subprocess.run(["showfigfonts"],
-                              capture_output=True, text=True, timeout=15)
+                              capture_output=True, text=True, errors="replace", timeout=15)
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
     return _parse_figlet_fonts(done.stdout)
@@ -208,7 +208,7 @@ def _figlet_fonts():
 
 TOILET_FONTS_DIR = os.path.join(
     os.environ.get("PREFIX", "/data/data/com.termux/files/usr"),
-    "share", "toilet", "fonts")
+    "share", "figlet")
 
 _TOILET_FONTS_CACHE = []
 
@@ -221,7 +221,8 @@ def _toilet_fonts():
                        if f.endswith(".tlf"))
     except OSError:
         return []
-    _TOILET_FONTS_CACHE.append(names)
+    if names:
+        _TOILET_FONTS_CACHE.append(names)
     return names
 
 
@@ -233,7 +234,7 @@ def _toilet(text: str, font: str = "", filter_: str = ""):
         argv += ["-F", filter_]
     argv.append(text)
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=15)
     except FileNotFoundError:
         return None, "toilet is not installed. Run: pkg install toilet"
     except subprocess.TimeoutExpired:

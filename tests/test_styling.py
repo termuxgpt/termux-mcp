@@ -281,6 +281,15 @@ class TestThemeChangesAreJournaled:
 
 
 class TestFonts:
+    def test_toilet_fonts_are_found_beside_the_figlet_ones(self, tmp_path):
+        assert styling.TOILET_FONTS_DIR.replace(os.sep, "/").endswith("share/figlet")
+        with mock.patch.object(styling, "TOILET_FONTS_DIR", str(tmp_path)), \
+             mock.patch.object(styling, "_TOILET_FONTS_CACHE", []):
+            (tmp_path / "slant.flf").write_text("")
+            assert styling._toilet_fonts() == []
+            (tmp_path / "future.tlf").write_text("")
+            assert styling._toilet_fonts() == ["future"]
+
     def test_parses_showfigfonts(self):
         sample = ("standard  Sample text:\n\nbig  Sample:\n\n"
                   "slant   Sample:\n")

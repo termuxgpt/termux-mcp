@@ -80,7 +80,7 @@ def sign(data: bytes, key_path: str, identity: str) -> dict:
             done = subprocess.run(
                 ["ssh-keygen", "-Y", "sign", "-f", key_path, "-n", NAMESPACE,
                  target],
-                capture_output=True, text=True, timeout=SIGN_TIMEOUT)
+                capture_output=True, text=True, errors="replace", timeout=SIGN_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as error:
             return {"error": str(error)}
         if done.returncode != 0:

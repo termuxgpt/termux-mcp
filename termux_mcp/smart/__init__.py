@@ -2,9 +2,9 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 
-from . import (accuracy, base, cache, context, device, digest, envtwin, explain,
+from . import (accuracy, always_on, base, cache, context, device, digest, envtwin, explain,
                fixgraph, goal, graph, health, intent, intent_tools, learn, meter,
-               power, reactor, sandbox, semantic, tasks, timeline)
+               power, reactor, sandbox, semantic, tasks, tiles, timeline)
 
 
 def _s(**props):
@@ -42,15 +42,25 @@ SMART_TOOL_DEFS = [
      "description": "Install only missing packages (pkg|pip) and return verified versions.",
      "inputSchema": _req(_s(names=ARR, manager={"type": "string", "enum": ["pkg", "pip"]}, task_id=STR), "names")},
     {"name": "file_edit", "category": "files",
-     "description": "Safe edit: find/replace, content or append; snapshot + verify + diff.",
+     "description": "Safe edit: find/replace, several edits [{find, replace}], content or append; snapshot + verify + diff.",
      "inputSchema": _req(_s(path=STR, find=STR, replace=STR, content=STR, append=STR, regex=BOOL, count=INT,
+                            edits={"type": "array", "items": {"type": "object"}},
                             dry_run=BOOL, task_id=STR), "path")},
     {"name": "service_ensure", "category": "services",
      "description": "Keep a long-running command up (bot, web server). Starts it detached, health-checks the "
                     "port, returns {up, pid, url} or the log tail and error codes.",
      "inputSchema": _req(_s(name=STR, cmd=STR, port=INT, cwd=STR, restart=BOOL, wait=INT), "name")},
     {"name": "service_stop", "category": "services", "description": "Stop a managed service.",
-     "inputSchema": _req(_s(name=STR), "name")},
+     "inputSchema": _req(_s(name=STR, keep=BOOL), "name")},
+    {"name": "app_tiles", "category": "phone",
+     "description": "One-tap tiles in the TermuxGPT app. action list|start. start shows a notification; "
+                    "the person agrees on the phone before anything runs. who: your name.",
+     "inputSchema": _s(action={"type": "string", "enum": ["list", "start"]}, name=STR, who=STR)},
+    {"name": "always_on", "category": "services",
+     "description": "Running services that start again after Termux or the phone restarts. "
+                    "action list|phone|keep|off|forget|stop|again.",
+     "inputSchema": _s(action={"type": "string", "enum": ["list", "phone", "keep", "off", "forget", "stop", "again"]},
+                       name=STR, title=STR, auto=BOOL)},
     {"name": "port_free", "category": "services",
      "description": "Show what holds a TCP port; with confirmed: true stop it and verify the port is free.",
      "inputSchema": _req(_s(port=INT, confirmed=BOOL), "port")},
@@ -133,8 +143,9 @@ SMART_TOOL_DEFS = [
      "description": "Flag claims in a final answer that no tool result backs.",
      "inputSchema": _req(_s(answer=STR, evidence=ARR, actions=ARR), "answer")},
     {"name": "watch_add", "category": "automation",
-     "description": "Event reactor: when {battery_below, charging, wifi, at 'HH:MM', every_min, file_changed, "
-                    "port_down, storage_below_gb} → action {cmd} and/or {notify}. Runs forever, 0 tokens.",
+     "description": "Event reactor: when {battery_below, battery_above, charger on|off, wifi_join, wifi_leave, arrive, leave, "
+                    "at 'HH:MM' with days, every_min, new_file, file_changed, notification, site_down, site_up, program_stops, "
+                    "port_down, storage_below_gb} → action {tell, say, sort, cmd, build_start, build_stop}. Runs forever, 0 tokens.",
      "inputSchema": _req(_s(when=OBJ, action=OBJ, name=STR, confirmed=BOOL), "when", "action")},
     {"name": "watch_list", "category": "automation", "description": "List event-reactor rules.",
      "inputSchema": _s()},
@@ -636,16 +647,23 @@ def _dispatch(name: str, p: dict) -> dict:
     if name == "tool_search":
         return _tool_search(p)
     if name == "pkg_ensure":
-        return intent_tools.pkg_ensure(p.get("names"), p.get("manager", "pkg"), p.get("task_id", ""))
+        return intent_tools.pkg_ensure(p.get("names") or p.get("packages") or p.get("name"), p.get("manager", "pkg"), p.get("task_id", ""))
     if name == "file_edit":
-        return intent_tools.file_edit(p.get("path", ""), p.get("find", ""), p.get("replace", ""),
+        find, replace = intent_tools.edit_words(p)
+        return intent_tools.file_edit(p.get("path", ""), find, replace,
                                       p.get("content"), int(p.get("count") or 0), b(p.get("regex")),
-                                      p.get("append", ""), p.get("task_id", ""), b(p.get("dry_run")))
+                                      p.get("append", ""), p.get("task_id", ""), b(p.get("dry_run")),
+                                      p.get("edits"))
     if name == "service_ensure":
-        return intent_tools.service_ensure(p.get("name", ""), p.get("cmd", ""), int(p.get("port") or 0),
-                                           p.get("cwd", ""), b(p.get("restart")), int(p.get("wait") or 15))
+        return always_on.started(p.get("name", ""), p.get("cmd", ""), int(p.get("port") or 0),
+                                 p.get("cwd", ""), b(p.get("restart")), int(p.get("wait") or 15))
     if name == "service_stop":
-        return intent_tools.service_stop(p.get("name", ""))
+        return always_on.stopped(p.get("name", ""), b(p.get("keep")))
+    if name == "app_tiles":
+        return tiles.app_tiles(str(p.get("action") or "list"), str(p.get("name", "")), str(p.get("who", "")))
+    if name == "always_on":
+        return always_on.always_on(str(p.get("action") or "list"), str(p.get("name", "")), str(p.get("title", "")),
+                                   b(p.get("auto")))
     if name == "port_free":
         return intent_tools.port_free(p.get("port"), b(p.get("confirmed")))
     if name == "project_profile":
@@ -715,7 +733,7 @@ def _dispatch(name: str, p: dict) -> dict:
     if name == "watch_toggle":
         return reactor.set_enabled(p.get("id", ""), b(p.get("enabled"), True))
     if name == "sandbox_run":
-        return sandbox.run(p.get("cmd", ""), p.get("path", ""), int(p.get("timeout") or 120))
+        return sandbox.run(p.get("cmd", ""), p.get("path") or p.get("cwd") or "", int(p.get("timeout") or 120))
     if name == "sandbox_apply":
         return sandbox.apply(p.get("sandbox", ""), b(p.get("confirmed")), p.get("task_id", ""))
     if name == "sandbox_discard":

@@ -245,6 +245,17 @@ class TestRouting:
         r = intent.route(text)
         assert r["candidates"][0]["tool"] in (tool if isinstance(tool, tuple) else (tool,)), r
 
+    @pytest.mark.parametrize("text", [
+        "install matrix and run", "install cmatrix and run it", "install figlet and show me hello",
+        "install htop, then open it", "Install CMatrix AND RUN",
+    ])
+    def test_install_then_use_is_not_a_package_list(self, text):
+        assert intent.route(text)["route"] != "local"
+
+    def test_plain_installs_still_run_locally(self):
+        assert intent.route("install git and vim")["route"] == "local"
+        assert intent.route("install git and vim")["candidates"][0]["params"] == {"names": ["git", "vim"]}
+
     def test_port_is_extracted(self):
         assert intent.route("kill whatever is on port 3000")["candidates"][0]["params"] == {"port": 3000}
 
@@ -285,6 +296,9 @@ class TestAccuracy:
         good = call("answer_check", answer="Installed git 2.45.1.", evidence=['{"versions":{"git":"2.45.1"}}'],
                     actions=["pkg_ensure git"])
         assert good["grounded"]
+        assert call("answer_check", answer="Created ~/tap/trip.7z, 8.05 km",
+                    evidence=["8.04672"], actions=['run {"cmd": "7z a trip.7z tap/trip; ls /home/tap/trip.7z"}'])["ok"]
+        assert not call("answer_check", answer="see ~/tap/other.7z, 9.05 km", evidence=["8.04672 /home/tap/trip.7z"])["ok"]
         bad = call("answer_check", answer="Installed git 2.46.0 and freed 3.2 GB.",
                    evidence=['{"versions":{"git":"2.45.1"}}'], actions=["pkg_ensure git"])
         claims = {u["claim"] for u in bad["unsupported"]}
@@ -356,6 +370,18 @@ class TestUnique:
         assert d["facts"]["projects"][0]["lang"] == "node"
         d = call("graph_query", q="is sh installed")
         assert d["facts"]["installed"]
+
+    def test_what_is_installed_lists_packages(self, fake_home):
+        from termux_mcp.smart import graph
+        call("graph_refresh", parts=["projects"])
+        with graph._lock:
+            conn = graph._conn()
+            conn.executemany("INSERT OR REPLACE INTO packages VALUES (?,?,'pkg')", [("htop", "3.3"), ("nano", "8.0")])
+            conn.commit()
+            conn.close()
+        for words in ("what is installed", "show installed packages", "list all packages"):
+            assert call("graph_query", q=words)["facts"]["installed"] == {"htop": "3.3", "nano": "8.0"}
+        assert call("graph_query", q="is htop installed")["facts"]["installed"] is True
 
 
 class TestTransports:

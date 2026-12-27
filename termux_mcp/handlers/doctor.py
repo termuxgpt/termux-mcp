@@ -129,6 +129,13 @@ def render_run(result: dict) -> str:
                     "\n", "\n    "))
         return "\n".join(lines)
 
+    if result.get("dry_run"):
+        lines = [f"{name}: preview only, nothing was run."]
+        for step in result.get("steps") or []:
+            what = step if isinstance(step, str) else step.get("run") or step.get("tool")
+            lines.append(f"  would run: {what}")
+        return "\n".join(lines)
+
     task_id = result.get("task_id")
     lines = [f"{name} done ({task_id})."]
     if result.get("success"):

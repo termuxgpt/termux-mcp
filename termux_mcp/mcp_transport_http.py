@@ -9,7 +9,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 
-from . import auth, kernel
+from . import auth, kernel, origin
 from . import mcp_config as cfg
 from . import mcp_core as core
 
@@ -42,12 +42,6 @@ def _bearer_from(headers) -> str:
     if auth.startswith("Bearer "):
         return auth[7:].strip()
     return ""
-
-
-def _origin_allowed(host: str, origin_header: str) -> bool:
-    if not origin_header:
-        return True
-    return origin_header in cfg.origin_allowlist()
 
 
 def _envelope_id(msg) -> object:
@@ -94,10 +88,14 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _same_site(self) -> bool:
+        reason = origin.refusal(self.headers, cfg.require_auth(), cfg.native_host())
+        if reason:
+            origin.reject(self, reason)
+        return not reason
+
     def _guard(self) -> bool:
-        host = self.headers.get("Host", "127.0.0.1").split(":")[0]
-        if not _origin_allowed(host, self.headers.get("Origin", "")):
-            self._send_json(403, {"error": "Origin not allowed"})
+        if not self._same_site():
             return False
         allowed, self._principal = _auth(_bearer_from(self.headers))
         if not allowed:
@@ -128,7 +126,8 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
             return {"_bad": True}
 
     def do_OPTIONS(self) -> None:
-
+        if not self._same_site():
+            return
         self.send_response(204)
         self.end_headers()
 

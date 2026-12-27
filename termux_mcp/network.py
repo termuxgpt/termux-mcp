@@ -11,7 +11,7 @@ def kill_port(port: int) -> None:
             f"lsof -t -i:{port}",
             shell=True,
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
         )
         for pid in result.stdout.strip().splitlines():
             if pid:

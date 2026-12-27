@@ -129,7 +129,7 @@ def render(jobs: List[Job], other: List[str]) -> str:
         if job.managed:
             meta = {"id": job.id, "label": job.label, "schedule": job.schedule, "command": job.command}
             out.append(MARKER + json.dumps(meta, ensure_ascii=False))
-            line = f"{job.schedule} {wrap(job)}"
+            line = f"{job.schedule} {wrap(job)}".replace("%", "\\%")
         else:
             if job.label and not job.id.startswith("tmcp-"):
                 out.append(f"# {job.label}")
@@ -178,7 +178,7 @@ def crond_running() -> bool:
 
 def read_crontab() -> str:
     try:
-        r = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["crontab", "-l"], capture_output=True, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return ""
     return r.stdout if r.returncode == 0 else ""
@@ -186,7 +186,7 @@ def read_crontab() -> str:
 
 def write_crontab(text: str) -> Optional[str]:
     try:
-        r = subprocess.run(["crontab", "-"], input=text, capture_output=True, text=True, timeout=10)
+        r = subprocess.run(["crontab", "-"], input=text, capture_output=True, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.SubprocessError) as e:
         return str(e)
     return None if r.returncode == 0 else (r.stderr.strip() or "crontab refused the change")

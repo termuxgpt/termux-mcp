@@ -19,7 +19,6 @@ _POSIX = pty is not None and hasattr(os, "fork") and hasattr(os, "setsid")
 
 from .config import (HOME, TERMINAL_IDLE_TIMEOUT, TERMINAL_MAX_SESSIONS,
                      TERMINAL_READ_BYTES, TERMINAL_RING_BYTES)
-from .security import get_risk_assessment
 
 _POLL_SECONDS = 0.5
 
@@ -489,17 +488,43 @@ def _as_int(value, default: int) -> int:
         return default
 
 
-def _risk_gate(cmd: str, confirmed: bool):
-    risk = get_risk_assessment(cmd)
-    if risk["blocked"]:
-        return {"text": risk["message"], "is_error": True}
-    if risk["requires_confirmation"] and not confirmed:
-        return {
-            "text": (risk["message"] + "\n\nRe-invoke with `confirmed: true` "
-                     "to proceed."),
-            "is_error": False,
-        }
-    return None
+def _folder(term) -> str:
+    try:
+        return os.readlink(f"/proc/{term.pid}/cwd")
+    except (OSError, AttributeError):
+        return getattr(term, "cwd", "") or ""
+
+
+def _risk_gate(cmd: str, params: dict, tool: str, term=None):
+    from . import guards
+    refused = guards.command(cmd, params, tool, _folder(term) if term else "")
+    if not refused:
+        return None
+    payload = refused[1]
+    if payload.get("requires_confirmation"):
+        return {"text": payload["message"] + "\n\nRe-invoke with `confirmed: true` to proceed.",
+                "is_error": False}
+    return {"text": payload["error"], "is_error": True}
+
+
+_ERASE = ("\x7f", "\b")
+_CLEAR_LINE = ("\x03", "\x04", "\x15", "\x1a")
+_ESCAPES = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|O.|.)?")
+
+
+def _typed(line: str, data: str):
+    done = []
+    for ch in _ESCAPES.sub("", data):
+        if ch in "\r\n":
+            done.append(line)
+            line = ""
+        elif ch in _CLEAR_LINE:
+            line = ""
+        elif ch in _ERASE:
+            line = line[:-1]
+        elif ch.isprintable():
+            line += ch
+    return [d.strip() for d in done if d.strip()], line[-4000:]
 
 
 def run_terminal_tool(name: str, params: dict) -> dict:
@@ -520,7 +545,7 @@ def run_terminal_tool(name: str, params: dict) -> dict:
     if name == "terminal_open":
         cmd = str(p.get("cmd") or "").strip()
         if cmd:
-            rejection = _risk_gate(cmd, bool(p.get("confirmed")))
+            rejection = _risk_gate(cmd, p, name)
             if rejection is not None:
                 return rejection
 
@@ -556,13 +581,14 @@ def run_terminal_tool(name: str, params: dict) -> dict:
         cmd = str(p.get("cmd") or "").strip()
         if not cmd:
             return {"text": "Missing 'cmd'.", "is_error": True}
-        rejection = _risk_gate(cmd, bool(p.get("confirmed")))
+        rejection = _risk_gate(cmd, p, name, term)
         if rejection is not None:
             return rejection
 
         if not term.write((cmd + "\r").encode("utf-8")):
             return {"text": f"Terminal {session_id} is no longer running.",
                     "is_error": True}
+        term.typed = ""
         time.sleep(0.8)
         preview = term.snapshot(TERMINAL_READ_BYTES).strip()
         return {
@@ -575,6 +601,12 @@ def run_terminal_tool(name: str, params: dict) -> dict:
         data = str(p.get("data") or "")
         if not data:
             return {"text": "Missing 'data'.", "is_error": True}
+        entered, waiting = _typed(getattr(term, "typed", ""), data)
+        for line in entered:
+            rejection = _risk_gate(line, p, name, term)
+            if rejection is not None:
+                return rejection
+        term.typed = waiting
         if not term.write(data.encode("utf-8")):
             return {"text": f"Terminal {session_id} is no longer running.",
                     "is_error": True}

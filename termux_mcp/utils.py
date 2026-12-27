@@ -5,6 +5,21 @@ import shlex
 import tempfile
 
 
+LOCATION_PROVIDERS = ("gps", "network")
+
+
+def location_command(provider: str = "gps") -> str:
+    first = provider if provider in LOCATION_PROVIDERS else "gps"
+    second = "network" if first == "gps" else "gps"
+    tries = [(first, "once", 12), (second, "once", 12), (first, "last", 4), (second, "last", 4)]
+    asks = " || ".join(f"ask {p} {r} {t}" for p, r, t in tries)
+    return ("if ! command -v termux-location >/dev/null; then "
+            "echo '{\"error\": \"termux-api is not installed. Run: pkg install termux-api, and install the Termux:API app\"}'; else "
+            "ask() { o=$(timeout $3 termux-location -p $1 -r $2 2>&1); "
+            "case \"$o\" in *latitude*|*ermission*) printf '%s\\n' \"$o\";; *) return 1;; esac; }; "
+            f"{asks} || printf '%s\\n' \"${{o:-{{\\\"error\\\": \\\"no location yet: turn location on\\\"}}}}\"; fi")
+
+
 def shell_quote(s: str) -> str:
     if not s:
         return "''"
@@ -94,18 +109,28 @@ def tmp_dir() -> str:
 
 
 def split_cd_chain(rest: str) -> tuple:
-    cut_at = None
-    cut_sep = None
-    for sep in (";", "&&"):
-        idx = rest.find(sep)
-        if idx != -1 and (cut_at is None or idx < cut_at):
-            cut_at, cut_sep = idx, sep
+    quote = ""
+    for at, char in enumerate(rest):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == ";" or rest.startswith("&&", at):
+            width = 1 if char == ";" else 2
+            return _plain_path(rest[:at]), rest[at + width:].strip()
+    return _plain_path(rest), None
 
-    if cut_at is None:
-        return rest.strip(), None
 
-    assert cut_sep is not None
-    return rest[:cut_at].strip(), rest[cut_at + len(cut_sep):].strip()
+def _plain_path(text: str) -> str:
+    text = text.strip()
+    if "\"" not in text and "'" not in text:
+        return text
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return text
+    return words[0] if len(words) == 1 else text
 
 
 def expand_home(path: str, home: str) -> str:
@@ -113,6 +138,11 @@ def expand_home(path: str, home: str) -> str:
         return home
     if path.startswith("~/"):
         return os.path.join(home, path[2:])
+    for name in ("HOME", "PREFIX", "TMPDIR"):
+        for form in (f"${name}", f"${{{name}}}"):
+            if path == form or path.startswith(form + "/"):
+                base = home if name == "HOME" else os.environ.get(name, "")
+                return base + path[len(form):] if base else path
     return path
 
 

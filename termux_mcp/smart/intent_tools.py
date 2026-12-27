@@ -24,9 +24,47 @@ def _pip_version(name: str) -> str:
     return res.out.strip()
 
 
+READY = {
+    "pillow": "python-pillow", "numpy": "python-numpy", "lxml": "python-lxml", "cryptography": "python-cryptography",
+    "bcrypt": "python-bcrypt", "pynacl": "python-pynacl", "psutil": "python-psutil", "greenlet": "python-greenlet",
+    "grpcio": "python-grpcio", "pyarrow": "python-pyarrow", "scipy": "python-scipy", "pandas": "python-pandas",
+    "matplotlib": "matplotlib", "contourpy": "python-contourpy", "kiwisolver": "python-kiwisolver",
+    "opencv-python": "opencv-python", "opencv-python-headless": "opencv-python", "torch": "python-torch",
+    "torchvision": "python-torchvision", "onnxruntime": "python-onnxruntime", "pymupdf": "python-pymupdf",
+    "msgpack": "python-msgpack", "brotli": "python-brotli", "apsw": "python-apsw", "jellyfish": "python-jellyfish",
+    "rpds-py": "python-rpds-py", "llvmlite": "python-llvmlite", "yt-dlp": "python-yt-dlp",
+}
+NEEDS = {
+    "reportlab": ("pillow",), "qrcode": ("pillow",), "python-pptx": ("pillow", "lxml"), "python-docx": ("lxml",),
+    "fpdf2": ("pillow",), "pdfplumber": ("pillow", "cryptography"), "pytesseract": ("pillow",),
+    "moviepy": ("numpy", "pillow"), "imageio": ("numpy", "pillow"), "matplotlib": ("numpy", "pillow"),
+    "seaborn": ("matplotlib", "pandas", "numpy"), "pandas": ("numpy",), "scikit-learn": ("numpy", "scipy"),
+    "statsmodels": ("numpy", "scipy", "pandas"), "yfinance": ("pandas", "numpy", "lxml"), "paramiko": ("cryptography", "bcrypt", "pynacl"),
+    "sqlalchemy": ("greenlet",), "pyopenssl": ("cryptography",), "jupyter": ("psutil", "rpds-py"), "notebook": ("psutil", "rpds-py"),
+}
+
+
+def _made_ready(names) -> list:
+    want = []
+    for name in names:
+        key = name.lower().replace("_", "-")
+        for part in (*NEEDS.get(key, ()), key):
+            for item in (*NEEDS.get(part, ()), part):
+                if item in READY and item not in want:
+                    want.append(item)
+    got = []
+    for item in want:
+        if _pip_version(item):
+            continue
+        res = base.sh(f"pkg install -y {READY[item]}", timeout=600, confirmed=True)
+        if res.ok:
+            got.append(READY[item])
+    return got
+
+
 def pkg_ensure(names, manager: str = "pkg", task_id: str = "") -> dict:
     if isinstance(names, str):
-        names = [n for n in re.split(r"[\s,]+", names) if n]
+        names = [n for n in re.split(r"[\s,\[\]\"']+", names) if n]
     names = [n for n in (names or []) if PKG_NAME.match(str(n))]
     if not names:
         return {"ok": False, "errors": [{"code": "E_ARGS", "msg": "names: list of package names"}]}
@@ -35,9 +73,13 @@ def pkg_ensure(names, manager: str = "pkg", task_id: str = "") -> dict:
     have = {n: get(n) for n in names}
     missing = [n for n, v in have.items() if not v]
     body = {"ok": True, "already": [n for n in names if have[n]]}
+    ready = _made_ready(missing) if missing and manager == "pip" else []
+    if ready:
+        body["ready"] = ready
+        missing = [n for n in missing if not get(n)]
     if missing:
         quoted = " ".join(shlex.quote(n) for n in missing)
-        cmd = (f"pip install {quoted} --break-system-packages" if manager == "pip"
+        cmd = (f"pip install --prefer-binary {quoted} --break-system-packages" if manager == "pip"
                else f"pkg install -y {quoted}")
         res = base.sh(cmd, timeout=900, confirmed=True)
         body["install"] = {k: v for k, v in digest.from_shell(res).items()
@@ -50,6 +92,10 @@ def pkg_ensure(names, manager: str = "pkg", task_id: str = "") -> dict:
             pass
     final = {n: get(n) for n in names}
     body["versions"] = {n: v for n, v in final.items() if v}
+    for n in [n for n, v in final.items() if not v and manager == "pkg" and n.startswith("python-")]:
+        final[n] = pkg_ensure([n[7:]], "pip").get("versions", {}).get(n[7:], "")
+        if final[n]:
+            body["versions"][n] = final[n]
     body["failed"] = [n for n, v in final.items() if not v]
     body["ok"] = not body["failed"]
     body["summary"] = (", ".join(f"{n} {v}" for n, v in body["versions"].items()) or "nothing installed") + \
@@ -70,9 +116,20 @@ def _abs(path: str) -> str:
     return os.path.normpath(path)
 
 
+_FIND_NAMES = ("find", "old", "old_string", "old_text", "old_str", "oldText", "search")
+_REPLACE_NAMES = ("replace", "new", "new_string", "new_text", "new_str", "newText", "replacement")
+
+
+def edit_words(edit) -> tuple:
+    if not isinstance(edit, dict):
+        return "", ""
+    return (next((str(edit[k]) for k in _FIND_NAMES if edit.get(k)), ""),
+            next((str(edit[k]) for k in _REPLACE_NAMES if edit.get(k) is not None), ""))
+
+
 def file_edit(path: str, find: str = "", replace: str = "", content=None,
               count: int = 0, regex: bool = False, append: str = "",
-              task_id: str = "", dry_run: bool = False) -> dict:
+              task_id: str = "", dry_run: bool = False, edits=None) -> dict:
     target = _abs(path)
     if not path:
         return {"ok": False, "errors": [{"code": "E_ARGS", "msg": "path required"}]}
@@ -88,7 +145,17 @@ def file_edit(path: str, find: str = "", replace: str = "", content=None,
     except OSError as error:
         return {"ok": False, "errors": [{"code": "E_IO", "msg": str(error)}]}
 
-    if content is not None:
+    if edits:
+        after = before
+        for number, edit in enumerate(edits if isinstance(edits, list) else [edits], 1):
+            old, new = edit_words(edit)
+            if not old:
+                return {"ok": False, "errors": [{"code": "E_ARGS", "msg": f"edit {number} needs find and replace"}]}
+            if old not in after:
+                return {"ok": False, "errors": [{"code": "E_NO_MATCH", "msg": f"edit {number}: find text not in file"}],
+                        "hint": "nothing was changed; re-read the exact lines and retry"}
+            after = after.replace(old, new)
+    elif content is not None:
         after = str(content)
     elif find:
         if regex:
@@ -143,6 +210,12 @@ def _svc_file(name: str) -> str:
 
 
 def _alive(pid) -> bool:
+    if hasattr(os, "WNOHANG"):
+        try:
+            if os.waitpid(int(pid), os.WNOHANG)[0]:
+                return False
+        except (OSError, ValueError, TypeError):
+            pass
     try:
         os.kill(int(pid), 0)
         return True
@@ -451,7 +524,8 @@ def _categories():
     home = base.home()
     prefix = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
     return {
-        "apt_cache": [os.path.join(prefix, "var", "cache", "apt", "archives")],
+        "apt_cache": [os.path.join(prefix, "var", "cache", "apt", "archives"),
+                      os.path.join(os.path.dirname(os.path.dirname(prefix)), "cache", "apt", "archives")],
         "pip_cache": [os.path.join(home, ".cache", "pip")],
         "npm_cache": [os.path.join(home, ".npm", "_cacache")],
         "tmp": [os.path.join(prefix, "tmp")],

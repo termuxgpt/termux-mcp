@@ -62,7 +62,7 @@ class TestWebSocketParity:
 
     def test_a_websocket_delete_trashes_instead_of_removing(self):
         path = self.target("gone.txt", "precious")
-        entries = self.call("delete", {"path": path})
+        entries = self.call("delete", {"path": path, "confirmed": True})
         assert not os.path.exists(path)
         assert entries[0]["kind"] == changes.DELETE
         with open(entries[0]["trash"], encoding="utf-8") as handle:

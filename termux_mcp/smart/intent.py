@@ -52,6 +52,10 @@ _NEGATIONS = re.compile(r"\b(when|whenever|every|if|schedule|remind|script|write
                         r"compile|build)\b", re.IGNORECASE)
 
 
+_THEN_USE = re.compile(r"\b(install|add|get me|set ?up)\b.*(?:\band\b|\bthen\b|,)\s*(?:then\s+)?"
+                       r"(run|open|start|launch|show|use|play)\b", re.IGNORECASE)
+
+
 def _command_like(text: str) -> str:
     t = str(text or "").strip().strip("`'\"")
     first = (t.split() or [""])[0]
@@ -91,7 +95,7 @@ def route(text: str) -> dict:
     penalty = 0.0
     if words > 14:
         penalty += 0.15
-    if _NEGATIONS.search(t):
+    if _NEGATIONS.search(t) or _THEN_USE.search(t):
         penalty += 0.35
     cands = []
     for tool, rx, build, conf, ro in _COMPILED:

@@ -199,20 +199,36 @@ _CLAIM_PATTERNS = [
     ("percent", re.compile(r"\b\d+(?:\.\d+)?%")),
     ("port", re.compile(r"(?:port|:)\s?(\d{2,5})\b", re.IGNORECASE)),
 ]
+_MAKERS = ("zip", "7z", "tar ", "magick", "convert", "ffmpeg", "python", "node ", "qpdf", "pdfunite", "doc_tool", "sqlite3", "cp ")
+_STATE_WORDS = re.compile(r"\b(?:is|are|already|not|isn't|aren't|both|currently)(?:\s+(?:already|not|both|currently|all))*\s+installed\b"
+                          r"|\binstalled\s+(?:here|packages?|programs?|apps?|versions?|tools?|on\s+(?:this|your)\s+phone)\b", re.IGNORECASE)
 _ACTION_CLAIMS = re.compile(r"\b(installed|removed|deleted|created|updated|upgraded|started|stopped|"
                             r"cloned|fixed|restored|killed|freed|scheduled|written|saved)\b", re.IGNORECASE)
+
+
+def _backed(kind: str, token: str, corpus: str, numbers: list) -> bool:
+    if token.lower() in corpus:
+        return True
+    if kind == "path":
+        parts = [p for p in token.lower().strip("~/.").split("/") if p]
+        return bool(parts) and "/".join(parts[-2:]) in corpus
+    if kind == "version" and re.fullmatch(r"\d+\.\d+", token):
+        places = len(token.split(".")[1])
+        return any(f"{n:.{places}f}" == token for n in numbers)
+    return False
 
 
 def answer_check(answer: str, evidence=None, actions=None) -> dict:
     corpus = "\n".join(str(x) for x in (evidence or [])) + "\n" + "\n".join(str(x) for x in (actions or []))
     corpus_low = corpus.lower()
+    numbers = [float(n) for n in re.findall(r"(?<![\d.])\d{1,15}\.\d{1,17}(?![\d.])", corpus)[:2000]]
     unsupported = []
     for kind, rx in _CLAIM_PATTERNS:
         for m in rx.finditer(answer or ""):
             token = m.group(1) if m.groups() else m.group(0)
-            if token.lower() not in corpus_low:
+            if not _backed(kind, token, corpus_low, numbers):
                 unsupported.append({"kind": kind, "claim": token})
-    verbs = {m.group(1).lower() for m in _ACTION_CLAIMS.finditer(answer or "")}
+    verbs = {m.group(1).lower() for m in _ACTION_CLAIMS.finditer(_STATE_WORDS.sub(" ", answer or ""))}
     if verbs and not actions and not evidence:
         unsupported.append({"kind": "action", "claim": ", ".join(sorted(verbs))})
     elif verbs and actions:
@@ -220,11 +236,11 @@ def answer_check(answer: str, evidence=None, actions=None) -> dict:
         roots = {"installed": ("install", "pkg_ensure"), "removed": ("uninstall", "remove", "rm", "delete"),
                  "deleted": ("delete", "rm", "trash"), "cloned": ("clone",), "started": ("service_ensure", "start"),
                  "stopped": ("kill", "stop", "port_free"), "scheduled": ("cron", "watch"),
-                 "written": ("write", "file_edit", ">"), "restored": ("undo", "rollback", "restore"),
+                 "written": ("write", "file_edit", ">") + _MAKERS, "restored": ("undo", "rollback", "restore"),
                  "freed": ("storage_clean", "clean", "rm ", "trash", "port_free"),
                  "fixed": ("fix_apply", "fix", "file_edit"), "killed": ("kill", "port_free", "service_stop"),
-                 "created": ("write", "mkdir", "touch", "file_edit", ">"), "updated": ("update", "upgrade", "file_edit", "pull"),
-                 "upgraded": ("upgrade", "install"), "saved": ("write", "save", "snapshot", "file_edit")}
+                 "created": ("write", "mkdir", "touch", "file_edit", ">") + _MAKERS, "updated": ("update", "upgrade", "file_edit", "pull"),
+                 "upgraded": ("upgrade", "install"), "saved": ("write", "save", "snapshot", "file_edit", ">") + _MAKERS}
         for v in verbs:
             keys = roots.get(v)
             if keys and not any(k in acted for k in keys):

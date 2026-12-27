@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -62,6 +63,26 @@ class TestParse:
         [job] = jobs(tab)
         assert job.id == "tmcp-disk" and job.command == "df -h" and job.log == "/h/termuxGPT/cron/disk.log"
         assert automations.render(*automations.parse(tab["text"])) == tab["text"]
+
+
+class TestPercentSigns:
+    def test_every_percent_is_escaped_for_cron(self, tab):
+        automations.add("0 9 * * *", "date +%Y-%m-%d", "Dated")
+        line = tab["text"].splitlines()[-1]
+        assert "%" in line and re.search(r"(?<!\\)%", line) is None
+
+    def test_the_line_cron_runs_is_the_wrapped_command(self, tab):
+        automations.add("0 9 * * *", "date +%Y", "Dated")
+        [job] = jobs(tab)
+        assert job.command == "date +%Y"
+        line = tab["text"].splitlines()[-1]
+        assert line.replace("\\%", "%") == f"{job.schedule} {automations.wrap(job)}"
+
+    def test_an_old_broken_line_is_repaired_on_the_next_change(self, tab):
+        automations.add("0 9 * * *", "echo a", "Old")
+        tab["text"] = tab["text"].replace("\\%", "%")
+        automations.add("0 10 * * *", "echo b", "New")
+        assert re.search(r"(?<!\\)%", tab["text"]) is None
 
 
 class TestMutations:

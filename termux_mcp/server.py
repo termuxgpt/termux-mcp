@@ -84,6 +84,18 @@ def run() -> None:
     logger.info("Press Ctrl+C to stop.\n")
 
     try:
+        from .smart import reactor
+        reactor.ensure_running()
+    except Exception:
+        logger.exception("The rules could not start")
+
+    try:
+        from .smart import always_on
+        always_on.begin(PORT)
+    except Exception as error:
+        logger.warning("Kept programs were not started: %s", error)
+
+    try:
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("Shutting down...")

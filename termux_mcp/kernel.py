@@ -142,18 +142,32 @@ PATH_KEYS = ("path", "file", "dest", "src", "cwd", "dir", "input", "output", "im
 
 WRITE_TOOLS = frozenset({
     "run", "write", "delete", "mkdir", "patch", "move", "copy", "cron-add", "cron_add", "cron_remove", "cron_toggle", "cron_update", "cron_setup", "git_commit", "service_watch", "service-guard",
-    "run_digest", "pkg_ensure", "file_edit", "service_ensure", "service_stop", "port_free", "project_run",
+    "run_digest", "pkg_ensure", "file_edit", "service_ensure", "service_stop", "always_on", "app_tiles", "port_free", "project_run",
     "storage_clean", "git_sync", "fix_apply", "tx_rollback", "watch_add", "watch_remove", "watch_toggle",
     "sandbox_apply", "restore_env", "recipe_share", "task_start", "learn_save", "fix_learn", "fix_share",
     "plan_replay", "goal_run", "policy_set", "cap_issue", "cap_revoke", "undo_task", "venv_ensure",
     "node_ensure", "proot_ensure", "proot_run", "cron_ensure", "tunnel", "tunnel_stop", "db_query",
     "log_watch", "backup_incremental", "clipboard_pipe", "share_to", "media_convert", "ssh_hosts",
-    "ssh_run", "terminal_open", "terminal_send", "approve", "undo", "do", "playbook_run", "harvest",
+    "ssh_run", "session_start", "session_run", "session_kill",
+    "terminal_open", "terminal_run", "terminal_send", "terminal_close", "approve", "undo", "do", "playbook_run", "harvest",
     "plan_cache_put",
+    "recipe_run", "recipe_save", "git_pr", "process_kill", "sms_send", "sms", "smart_install", "cloud_sync",
+    "backup", "restore", "download", "image_process", "qrcode", "context_save", "history_save", "history_clear",
+    "clipboard_set", "camera", "camera_photo", "camera_scan", "share", "open_url", "capsule", "playbooks", "doctor",
+    "theme_apply", "theme_revert", "sandbox_run", "call", "wallpaper", "torch", "brightness", "volume",
+    "microphone_record", "screen_record", "media_player", "storage_get", "infrared", "video_process", "web_server",
+    "git_op", "git_smart", "pkg_smart", "dev_env", "script_gen", "config_fix", "permission_fix", "ssh_wizard",
+    "service_guard", "port_manage", "quick_cmd", "migrate", "notify_remove",
 })
 
 
 _READ_MODES = {
+    "app_tiles": lambda p: str(p.get("action") or "list") == "list",
+    "always_on": lambda p: str(p.get("action") or "list") in ("list", "phone"),
+    "git_pr": lambda p: str(p.get("action") or "list").strip() in ("list", "status", "view", "diff"),
+    "doctor": lambda p: not p.get("fix"),
+    "playbooks": lambda p: not p.get("run") and not p.get("undo"),
+    "capsule": lambda p: str(p.get("action") or "preview").strip().lower() == "preview",
     "db_query": lambda p: not p.get("write"),
     "clipboard_pipe": lambda p: str(p.get("direction", "get")) == "get",
     "ssh_hosts": lambda p: str(p.get("action", "list")) == "list",
@@ -166,11 +180,17 @@ _READ_MODES = {
 }
 
 
+def _honours_dry_run(name: str) -> bool:
+    from .smart import SMART_TOOLS
+    return name in SMART_TOOLS or name in ("do", "playbooks", "smart_install")
+
+
 def is_write_call(name: str, params=None) -> bool:
+    name = str(name or "").replace("-", "_")
     if name not in WRITE_TOOLS:
         return False
     p = params if isinstance(params, dict) else {}
-    if p.get("dry_run") in (True, "true", 1):
+    if p.get("dry_run") in (True, "true", 1) and _honours_dry_run(name):
         return False
     probe = _READ_MODES.get(name)
     return not (probe and probe(p))

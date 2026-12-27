@@ -3,7 +3,7 @@ import re
 import time
 from typing import TYPE_CHECKING
 
-from .. import automations
+from .. import automations, guards
 from ..safety import snapshot_before_write
 from ..shell import execute_streaming, get_current_dir
 from ..utils import (shell_quote, require_int, is_safe_path, is_sensitive_path,
@@ -17,22 +17,23 @@ HOME = os.environ.get("HOME", "/data/data/com.termux/files/home")
 CRON_FIELD = r"[0-9*/,\-]+"
 CRON_SCHEDULE_RE = re.compile(rf"{CRON_FIELD}(?: {CRON_FIELD}){{4}}")
 
-PR_STATES = ("open", "closed", "merged", "all")
-PR_MERGE_METHODS = ("merge", "squash", "rebase")
+
+
+SYSTEM_INFO = r"""
+cpu=$(top -bn1 2>/dev/null | awk '/%cpu/ {for (i = 1; i <= NF; i++) {if ($i ~ /%cpu$/) all = $i + 0; if ($i ~ /%idle$/) idle = $i + 0}} END {if (all > 0) printf "%d", (all - idle) * 100 / all}')
+ram=$(free -m 2>/dev/null | awk '/Mem:/ {print $2, $3}')
+disk=$(df -k "$HOME" 2>/dev/null | awk 'NR > 1 && $2 > 0 {print int($2 / 1024), int($3 / 1024); exit}')
+temp=$(awk '{print int($1 / 1000)}' /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
+[ -n "$up" ] || up=$(uptime 2>/dev/null | awk '{sub(/^.* up +/, ""); if (match($0, /^[0-9]+ day/)) {t = $1 * 86400; sub(/^[0-9]+ days?, */, "")} if (match($0, /^[0-9]+:[0-9]+/)) {split($1, p, /[:,]/); t += p[1] * 3600 + p[2] * 60} else if (match($0, /^[0-9]+ min/)) t += $1 * 60; print t + 0}')
+set -- ${ram:-0 0}; ram_all=$1; ram_used=$2
+set -- ${disk:-0 0}; disk_all=$1; disk_used=$2
+printf '{"cpu_percent":"%s","ram_mb_total":%d,"ram_mb_used":%d,"disk_mb_total":%d,"disk_mb_used":%d,"temp_celsius":%d,"uptime_seconds":%d}\n' "${cpu:-0}" "${ram_all:-0}" "${ram_used:-0}" "${disk_all:-0}" "${disk_used:-0}" "${temp:-0}" "${up:-0}"
+""".strip()
 
 
 def handle_system_info(handler: "BaseHTTPRequestHandler", _data: dict) -> None:
-    cmd = (
-        'cpu=$(top -bn1 2>/dev/null | grep -oP "[0-9.]+%" | head -1 | tr -d "%" || echo 0);'
-        'ram_total=$(free -m 2>/dev/null | awk "/Mem:/{print \\$2}" || echo 0);'
-        'ram_used=$(free -m 2>/dev/null | awk "/Mem:/{print \\$3}" || echo 0);'
-        'disk_total=$(df -m /data 2>/dev/null | awk "END{print \\$2}" || echo 0);'
-        'disk_used=$(df -m /data 2>/dev/null | awk "END{print \\$3}" || echo 0);'
-        'temp=0; [ -r /sys/class/thermal/thermal_zone0/temp ] && temp=$(($(cat /sys/class/thermal/thermal_zone0/temp)/1000));'
-        'uptime=0; [ -r /proc/uptime ] && uptime=$(awk "{print int(\\$1)}" /proc/uptime);'
-        'echo "{\\"cpu_percent\\":\\"$cpu\\",\\"ram_mb_total\\":$ram_total,\\"ram_mb_used\\":$ram_used,\\"disk_mb_total\\":$disk_total,\\"disk_mb_used\\":$disk_used,\\"temp_celsius\\":$temp,\\"uptime_seconds\\":$uptime}"'
-    )
-    execute_streaming(handler, cmd)
+    execute_streaming(handler, SYSTEM_INFO)
 
 
 def handle_process_list(handler: "BaseHTTPRequestHandler", data: dict) -> None:
@@ -253,54 +254,11 @@ def handle_cloud_sync(handler: "BaseHTTPRequestHandler", data: dict) -> None:
 
 
 def handle_git_pr(handler: "BaseHTTPRequestHandler", data: dict) -> None:
-    action = data.get("action", "list").strip()
-    repo = data.get("repo", "").strip()
-    number = str(data.get("number", "")).strip()
     try:
-        safe_number = require_int(number) if number else ""
-    except ValueError:
-        json_response(handler, 400, {"error": "Valid PR number required"})
+        cmd = guards.pull_request(data)
+    except ValueError as e:
+        json_response(handler, 400, {"error": str(e)})
         return
-    flags = f" --repo {shell_quote(repo)}" if repo else ""
-
-    if action == "list":
-        state = data.get("state", "open").strip()
-        if state not in PR_STATES:
-            json_response(handler, 400, {
-                "error": f"state must be one of: {', '.join(PR_STATES)}"})
-            return
-        limit = require_int(data.get("limit", 10))
-        cmd = (
-            f'echo {shell_quote("PRs (" + state + "):")};'
-            f'gh pr list --state {state} --limit {limit} {flags} 2>&1 || echo "Install: pkg install gh && gh auth login"'
-        )
-    elif action == "view":
-        if not number: json_response(handler, 400, {"error": "PR number required"}); return
-        cmd = f'gh pr view {safe_number} {flags} 2>&1 || echo "PR #{safe_number} not found"'
-    elif action == "diff":
-        if not number: json_response(handler, 400, {"error": "PR number required"}); return
-        cmd = f'gh pr diff {safe_number} {flags} 2>&1 | head -300 || echo "Cannot show diff"'
-    elif action == "merge":
-        if not number: json_response(handler, 400, {"error": "PR number required"}); return
-        method = data.get("method", "merge").strip()
-        if method not in PR_MERGE_METHODS:
-            json_response(handler, 400, {
-                "error": f"method must be one of: {', '.join(PR_MERGE_METHODS)}"})
-            return
-        cmd = f'echo {shell_quote("Merging PR #" + safe_number + "...")}; gh pr merge {safe_number} --{method} {flags} 2>&1 || echo "Merge failed"'
-    elif action == "approve":
-        if not number: json_response(handler, 400, {"error": "PR number required"}); return
-        cmd = f'gh pr review {safe_number} --approve {flags} 2>&1 || echo "Approve failed"'
-    elif action == "status":
-        cmd = f'echo "PR Status:"; gh pr status {flags} 2>&1 || echo "No PRs or gh not configured"'
-    elif action == "create":
-        title = data.get("title", "").strip()
-        if not title: json_response(handler, 400, {"error": "PR title required"}); return
-        body = data.get("body", "").strip()
-        draft = " --draft" if data.get("draft", False) else ""
-        cmd = f'echo {shell_quote("Creating: " + title + "...")}; gh pr create --title {shell_quote(title)} --body {shell_quote(body or "")} --base {shell_quote(data.get("base","main").strip())}{draft} {flags} 2>&1 || echo "Create failed"'
-    else:
-        cmd = 'echo "Actions: list view diff merge approve status create"'
     execute_streaming(handler, cmd)
 
 
@@ -389,13 +347,10 @@ def handle_recipe_list(handler: "BaseHTTPRequestHandler", _data: dict) -> None:
 
 
 def handle_recipe_run(handler: "BaseHTTPRequestHandler", data: dict) -> None:
-    recipe_id = data.get("recipe", "").strip()
-    recipes = _load_recipes()
-    recipe = recipes.get(recipe_id) or recipes.get(list(recipes.keys())[0]) if recipes else None
-    if not recipe:
-        json_response(handler, 404, {"error": f"Recipe '{recipe_id}' not found"})
+    cmd, refused = guards.recipe(_load_recipes(), data, get_current_dir())
+    if refused:
+        json_response(handler, *refused)
         return
-    cmd = " && ".join([f'echo {shell_quote(f"> {s}")} && {s}' for s in recipe["steps"]])
     execute_streaming(handler, cmd)
 
 

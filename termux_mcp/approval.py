@@ -27,7 +27,7 @@ def key(action=None) -> str:
 
 def _run(argv, timeout=ASK_TIMEOUT):
     try:
-        done = subprocess.run(argv, capture_output=True, text=True,
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace",
                               timeout=timeout)
     except FileNotFoundError:
         return "", NO_API

@@ -162,6 +162,10 @@ def query(q: str) -> dict:
                 p = conn.execute("SELECT count(*) FROM packages WHERE manager='pip'").fetchone()[0]
                 return {"ok": True, "summary": f"{n} pkg packages, {p} pip packages",
                         "facts": {"pkg": n, "pip": p}}
+            if re.search(r"\b(what|which|list|show|all|everything)\b.*\binstalled\b|\binstalled (packages?|programs?|apps?)\b|\blist\b.*\bpackages?\b", low):
+                rows = conn.execute("SELECT name, version FROM packages WHERE manager='pkg' ORDER BY name").fetchall()
+                return {"ok": True, "summary": f"{len(rows)} packages installed",
+                        "facts": {"installed": {n: v for n, v in rows}}}
             m = re.search(r"(?:is|are|do i have|have)\s+([\w.+-]+)\s+(?:installed|there|available)", low) \
                 or re.search(r"(?:version of|which version|what version)\s+(?:is\s+)?([\w.+-]+)", low) \
                 or re.search(r"^([\w.+-]+)\s+(?:version|installed\??)$", low) \

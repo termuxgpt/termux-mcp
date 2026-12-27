@@ -8,7 +8,7 @@
   "match": {},
   "requires": [],
   "steps": [
-    {"run": "pkg clean", "verify": "test -d $PREFIX/var/cache/apt/archives"},
+    {"run": "pkg clean", "verify": "! ls $PREFIX/../../cache/apt/archives/*.deb >/dev/null 2>&1"},
     {"run": "df -h $HOME | tail -1"}
   ],
   "success": "The downloaded package archives are gone. Nothing installed was touched."

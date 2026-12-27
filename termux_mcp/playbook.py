@@ -469,7 +469,7 @@ def run_check(check: dict, timeout: int = PROBE_TIMEOUT) -> dict:
 
     try:
         done = subprocess.run(str(check.get("probe") or ""), shell=True,
-                              capture_output=True, text=True, timeout=timeout)
+                              capture_output=True, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return dict(finding, ok=False, detail=f"no answer in {timeout}s")
     except OSError as error:

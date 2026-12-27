@@ -119,7 +119,8 @@ def _write_roots(pol: dict):
 
 def check_tool(name: str) -> str:
     pol = get()
-    if name in (pol.get("deny_tools") or []):
+    denied = {str(t).replace("-", "_") for t in pol.get("deny_tools") or []}
+    if str(name or "").replace("-", "_") in denied:
         return f"policy: the tool {name} is disabled on this device"
     return ""
 

@@ -13,10 +13,16 @@ MAX_BYTES = 60 * 1024 * 1024
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "build", "dist"}
 
 
+def _keep(folder: str, names) -> list:
+    boxes = os.path.realpath(base.root("sandbox"))
+    return [n for n in names if n not in SKIP_DIRS
+            and os.path.realpath(os.path.join(folder, n)) != boxes]
+
+
 def _size(path: str) -> int:
     total = 0
     for dirpath, dirnames, filenames in os.walk(path):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = _keep(dirpath, dirnames)
         for f in filenames:
             try:
                 total += os.path.getsize(os.path.join(dirpath, f))
@@ -27,14 +33,14 @@ def _size(path: str) -> int:
     return total
 
 
-def _ignore(_dir, names):
-    return [n for n in names if n in SKIP_DIRS]
+def _ignore(folder, names):
+    return set(names) - set(_keep(folder, names))
 
 
 def _walk(root):
     files = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = _keep(dirpath, dirnames)
         for f in filenames:
             full = os.path.join(dirpath, f)
             files[os.path.relpath(full, root)] = full
@@ -45,12 +51,19 @@ def run(cmd: str, path: str = "", timeout: int = 120) -> dict:
     src = os.path.abspath(os.path.expanduser(path or os.getcwd()))
     if not os.path.isdir(src):
         return {"ok": False, "errors": [{"code": "E_NO_FILE", "msg": f"{src} is not a folder"}]}
+    boxes = os.path.realpath(base.root("sandbox"))
+    if (os.path.realpath(src) + os.sep).startswith(boxes + os.sep):
+        return {"ok": False, "errors": [{"code": "E_ARGS", "msg": "that folder is already a sandbox"}]}
     if _size(src) > MAX_BYTES:
         return {"ok": False, "errors": [{"code": "E_TOO_BIG", "msg": "folder over 60 MB; sandbox a subfolder"}]}
     sid = "sb-" + hashlib.sha1(f"{src}{cmd}{os.getpid()}{os.urandom(4).hex()}".encode()).hexdigest()[:8]
     box = os.path.join(base.ensure_dir(base.root("sandbox")), sid)
     work = os.path.join(box, "work")
-    shutil.copytree(src, work, ignore=_ignore, symlinks=True)
+    try:
+        shutil.copytree(src, work, ignore=_ignore, symlinks=True)
+    except (OSError, shutil.Error) as e:
+        shutil.rmtree(box, ignore_errors=True)
+        return {"ok": False, "errors": [{"code": "E_COPY", "msg": f"could not copy the folder: {str(e)[:200]}"}]}
     res = base.sh(cmd, timeout=timeout, cwd=work)
     d = digest.from_shell(res)
     before, after = _walk(src), _walk(work)

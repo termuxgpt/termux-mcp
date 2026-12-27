@@ -428,7 +428,7 @@ def handle_optimize(handler: "BaseHTTPRequestHandler", data: dict) -> None:
         'echo "Cache sizes:"',
         'echo "Pip: $(du -sh ~/.cache/pip 2>/dev/null | cut -f1 || echo 0)"',
         'echo "npm: $(du -sh ~/.npm 2>/dev/null | cut -f1 || echo 0)"',
-        'echo "apt: $(du -sh /data/data/com.termux/files/usr/var/cache/apt/archives/ 2>/dev/null | cut -f1 || echo 0)"',
+        'echo "apt: $(du -sh /data/data/com.termux/cache/apt/archives/ 2>/dev/null | cut -f1 || echo 0)"',
         'echo "---"',
         'echo "=== Recommendations ==="',
         'echo "💡 pip cache purge — clears pip downloads"',

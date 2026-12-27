@@ -82,7 +82,7 @@ def parse_package_ops(cmd: str) -> list:
 def _dpkg_installed(names: list) -> set:
     try:
         r = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${Status}\n", *names],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, errors="replace", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return set()
     return {line.split()[0] for line in r.stdout.splitlines() if line.endswith("install ok installed")}
@@ -297,7 +297,7 @@ def summarise(entries: list) -> str:
 
 def _run_undo(cmd: str):
     try:
-        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=900)
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, errors="replace", timeout=900)
     except (OSError, subprocess.SubprocessError) as error:
         return False, str(error)
     return r.returncode == 0, (r.stdout + r.stderr).strip()

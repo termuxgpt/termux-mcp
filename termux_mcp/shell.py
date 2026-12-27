@@ -18,7 +18,10 @@ _current_dir: str = os.getcwd()
 
 
 def get_current_dir() -> str:
+    global _current_dir
     with _cwd_lock:
+        if not os.path.isdir(_current_dir):
+            _current_dir = HOME
         return _current_dir
 
 
@@ -264,7 +267,7 @@ def _run_process(handler: "BaseHTTPRequestHandler", raw_cmd: str,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "stdin": subprocess.PIPE,
-            "text": True,
+            "text": True, "errors": "replace",
             "cwd": get_current_dir(),
         }
         from . import kernel
