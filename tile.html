@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-brF/+D3H36144XBKWLX8Q62OmISwr13CxWlgkkR65v4='; style-src 'sha256-KJacewknwx+XuNMCf+v0iJcBDCQSF7SrHP25YKYWjtw='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>A tile for TermuxGPT</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--ink:#17130f;--quiet:#5f574d;--on:#fff;--tile:#9accff}
+@media(prefers-color-scheme:dark){:root{--bg:#14110d;--ink:#fff6e6;--quiet:#beb2a1;--on:#17130f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.4 system-ui,sans-serif}
+main{max-width:480px;min-height:100vh;margin:0 auto;padding:44px 24px 26px;display:flex;flex-direction:column;gap:14px}
+h1{font-size:32px;line-height:1.1;font-weight:600;margin:0}
+h2{font-size:17px;font-weight:600;margin:14px 0 0}
+p{margin:0;color:var(--quiet)}
+#tile{background:var(--tile);color:#17130f;border-radius:28px;padding:66px 18px 18px;font-size:26px;line-height:1.1;font-weight:600;overflow-wrap:anywhere}
+a{display:flex;align-items:center;justify-content:center;min-height:58px;padding:8px 18px;border-radius:29px;font-weight:600;text-align:center;text-decoration:none;background:var(--ink);color:var(--on)}
+a.quiet{background:none;color:var(--ink);text-decoration:underline}
+a:focus-visible{outline:3px solid #ffcf3f;outline-offset:3px}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Someone sent you a tile</h1>
+<div id="tile" dir="auto" hidden></div>
+<p id="words">The name was written by the sender. The app shows you what the tile does before you add it.</p>
+<a id="open" rel="noreferrer" hidden>Open in TermuxGPT</a>
+<h2>No app yet?</h2>
+<p>Get TermuxGPT for Android, then come back and open this link again.</p>
+<a class="quiet" rel="noreferrer" href="https://play.google.com/store/apps/details?id=com.codeninja.termuxgpt">Get the app</a>
+<p>The tile is inside the link. This page does not store it or send it anywhere.</p>
+<noscript><p>This page needs JavaScript to read the link.</p></noscript>
+</main>
+<script>
+(function () {
+  'use strict';
+  var byId = function (id) { return document.getElementById(id); };
+  var match = /^#(\d{1,3})\.([A-Za-z0-9_-]{12,6000})$/.exec(location.hash);
+  if (!match) {
+    byId('title').textContent = 'This link has no tile in it';
+    byId('words').textContent = 'Part of the link may be missing. Ask your friend to send it again.';
+    return;
+  }
+  var open = byId('open');
+  open.setAttribute('href', 'termuxgpt://tile#' + match[1] + '.' + match[2]);
+  open.hidden = false;
+  if (match[1] !== '1' || typeof DecompressionStream === 'undefined') return;
+  readName(match[2]).then(function (name) {
+    if (!name) return;
+    byId('tile').textContent = name;
+    byId('tile').hidden = false;
+  }).catch(function () {});
+
+  async function readName(code) {
+    var raw = atob(code.replace(/-/g, '+').replace(/_/g, '/'));
+    var bytes = Uint8Array.from(raw, function (c) { return c.charCodeAt(0); });
+    var packed = bytes.slice(6);
+    var signed = new Uint8Array(packed.length + 1);
+    signed[0] = 1;
+    signed.set(packed, 1);
+    var sum = new Uint8Array(await crypto.subtle.digest('SHA-256', signed));
+    for (var i = 0; i < 6; i++) if (sum[i] !== bytes[i]) return '';
+    var reader = new Blob([packed]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+    var text = '';
+    var size = 0;
+    var decoder = new TextDecoder('utf-8', { fatal: true });
+    for (;;) {
+      var part = await reader.read();
+      if (part.done) break;
+      size += part.value.length;
+      if (size > 16384) {
+        await reader.cancel();
+        return '';
+      }
+      text += decoder.decode(part.value, { stream: true });
+    }
+    var data = JSON.parse(text + decoder.decode());
+    var name = data && data.t;
+    if (typeof name !== 'string' || !name || name.length > 60) return '';
+    if (/[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/u.test(name)) return '';
+    return name;
+  }
+})();
+</script>
+</body>
+</html>

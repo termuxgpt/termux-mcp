@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.codeninja.termuxgpt",
+      "sha256_cert_fingerprints": [
+        "7D:FF:7F:50:8F:55:D0:88:A0:8F:15:29:DF:B9:6E:D6:4A:A9:77:1F:CB:86:1C:48:62:9D:F9:84:89:DE:03:CC"
+      ]
+    }
+  }
+]
